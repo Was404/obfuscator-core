@@ -5,8 +5,8 @@
 //!   inspector — разбор ELF (goblin), отчёт, кандидаты на обфускацию;
 //!   csource   — поиск определений функций в исходнике на C;
 //!   obfsource — переписывание одной функции эквивалентным кодом;
-//!   obfelf    — байтовая обфускация готового ELF (code caves, .comment,
-//!               паддинг заголовков, межсекционные гэпы, junk-секция);
+//!   obfelf    — дополнительные изменения ELF вне диапазонов функций;
+//!   obfelf_code — консервативная мутация машинных инструкций x86-64;
 //!   pipeline  — сценарии «C-файл → ELF → новый C → запуск» и
 //!               «готовый ELF → обфусцированный ELF → запуск»;
 //!   cli       — разбор аргументов командной строки.
@@ -22,5 +22,6 @@ pub mod csource;
 pub mod dicts;
 pub mod inspector;
 pub mod obfelf;
+pub mod obfelf_code;
 pub mod obfsource;
 pub mod pipeline;

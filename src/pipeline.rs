@@ -9,14 +9,14 @@
 //!   4. компилируем demo_obf.c и запускаем обе версии — вывод обязан
 //!      совпасть, это и есть проверка эквивалентности.
 //!
-//! Сценарий B — вход готовый ELF (run_obf_elf), например /bin/ls:
-//!   1. инспектор читает файл как есть и строит карту функций;
-//!   2. байтовый обфускатор (obfelf) заполняет code caves, обезличивает
-//!      .comment, перезаписывает паддинг заголовка, заполняет
-//!      межсекционные гэпы и добавляет junk-секцию; байты функций из
-//!      карты не трогаются;
-//!   3. результат записывается в .obf-build/, обе версии запускаются —
-//!      вывод обязан совпасть.
+//! Сценарий B — вход готовый ELF (run_obf_elf):
+//!   1. инспектор читает ELF и строит карту функций;
+//!   2. obfelf_code декодирует подходящие локальные функции x86-64 и
+//!      переставляет независимые MOV-пары одинаковой длины;
+//!   3. obfelf выполняет дополнительные изменения метаданных/свободных
+//!      областей, не затрагивая диапазоны функций;
+//!   4. результат записывается и обе версии запускаются для сравнения.
+
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -247,7 +247,7 @@ pub fn run_obf(src_path: &str, want: Option<&str>, seed: Option<u64>) -> ExitCod
     let same = out_o == out_b && code_o == code_b;
 
     // ── Шаг 6. ELF после обфускации: функция всё та же, но выросла ──
-    println!("\n[6/6] Инспектор по обфусцированной версии:");
+    println!("\n[7/7] Инспектор по обфусцированной версии:");
     if let Ok(nb) = std::fs::read(&obf_elf) {
         if let Ok(ni) = ElfInspector::parse(&obf_elf, &nb) {
             if let Some(c) = ni.candidates().into_iter().find(|c| c.name == chosen.name) {
@@ -268,12 +268,13 @@ pub fn run_obf(src_path: &str, want: Option<&str>, seed: Option<u64>) -> ExitCod
     }
 }
 
-/// Команда для готовых бинарников: obfuscator-core -obf /bin/ls [-f имя] [-s зерно]
+/// Команда для готовых ELF x86-64.
 ///
-/// Инспектор читает ELF как есть и передаёт обфускатору карту функций
-/// (кандидаты); байтовый обфускатор обфусцирует всё вне функций и сразу
-/// запускает обе версии — оригинал и вариант. `want` (-f) выбирает
-/// функцию-якорь отчёта; `seed` — как в run_obf (None → новый вариант).
+/// Инспектор строит карту функций; `obfelf_code` меняет инструкции
+/// подходящих локальных функций, `obfelf` выполняет дополнительные
+/// структурные изменения ELF. После записи запускаются обе версии.
+/// `want` (-f) ограничивает выбранную функцию; без него проверяются все
+/// подходящие локальные функции. `seed` — как в run_obf.
 pub fn run_obf_elf(src_path: &str, want: Option<&str>, seed: Option<u64>) -> ExitCode {
     println!("=== obfuscator-core: байтовая обфускация ELF {} ===", src_path);
 
@@ -295,12 +296,12 @@ pub fn run_obf_elf(src_path: &str, want: Option<&str>, seed: Option<u64>) -> Exi
     let cands = insp.candidates();
     let orig_sections = insp.section_count();
     let orig_size = bytes.len();
-    println!("\n[1/6] Инспектор нашёл в {} функции-кандидаты: {}", src_path,
+    println!("\n[1/7] Инспектор нашёл в {} функции-кандидаты: {}", src_path,
              if cands.is_empty() { "список пуст (stripped-файл без символов)".to_string() }
              else { format!("{} шт.", cands.len()) });
     print_candidates("  (имя            @ адрес          размер   секция)", &cands);
 
-    // ── Шаг 2. Функция-якорь: самые крупные байты кода остаются нетронутыми ──
+    // ── Шаг 2. Функция-якорь для отчёта/ключа -f ──
     let anchor = match want {
         Some(w) => match cands.iter().find(|c| c.name == w) {
             Some(c) => Some(c.clone()),
@@ -313,29 +314,72 @@ pub fn run_obf_elf(src_path: &str, want: Option<&str>, seed: Option<u64>) -> Exi
     };
     match &anchor {
         Some(a) => println!(
-            "\n[2/6] Якорь — функция «{}» (0x{:x}, {} байт, секция {}); \
-             байты всех функций-кандидатов не трогаются",
+            "\n[2/7] Приоритетная функция «{}» (0x{:x}, {} байт, секция {}); \
+             без -f движок проверит все подходящие функции",
             a.name, a.addr, a.size, a.section
         ),
         None => println!(
-            "\n[2/6] Кандидатов-функций нет — обфусцируются только служебные \
-             области файла (паддинг, .comment, гэпы)"
+            "\n[2/7] Кандидатов-функций нет — машинная мутация невозможна"
         ),
     }
 
-    // ── Шаг 3. Байтовый обфускатор: инспектор передал карту, обфусцируем ──
-    let result = match obfelf::obfuscate(bytes, &cands, seed) {
+    // ── Шаг 3. Реальная мутация машинных инструкций ──
+    let code_result = match crate::obfelf_code::obfuscate(
+        bytes.clone(),
+        &cands,
+        want,
+        seed,
+    ) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("Обфускация не удалась: {}", e);
+            eprintln!("Машинная обфускация не удалась: {}", e);
             return ExitCode::FAILURE;
         }
     };
-    println!("\n[3/6] Обфускатор переписал байты:");
-    println!(
-        "  зерно (seed): {} (0x{:016x}) — тот же seed даёт тот же файл, другой seed даёт другой вариант",
-        result.seed, result.seed
-    );
+    // Нулевое число MOV-перестановок не должно обрывать конвейер:
+    // ниже находятся уже реализованные структурные преобразования ELF
+    // (code caves, .comment, межсекционные гэпы и junk-секция). Они должны
+    // выполняться и тогда, когда в выбранных функциях нет безопасной MOV-пары.
+    if code_result.swapped_pairs == 0 {
+        println!("\n[3/7] В машинном коде не найдено безопасных независимых MOV-пар; продолжаем структурную обработку ELF.");
+        for reason in &code_result.skipped {
+            println!("  причина/пропуск: {}", reason);
+        }
+    } else {
+        println!("\n[3/7] Полиморфный движок изменил машинный код:");
+        println!(
+            "  зерно (seed): {} (0x{:016x}) — воспроизводимый вариант",
+            code_result.seed, code_result.seed
+        );
+        println!(
+            "  просмотрено функций: {}; преобразовано: {}; переставлено независимых пар MOV: {}",
+            code_result.functions_scanned,
+            code_result.functions_transformed,
+            code_result.swapped_pairs
+        );
+        for reason in &code_result.skipped {
+            println!("  пропуск: {}", reason);
+        }
+    }
+
+    // ── Шаг 4. Выполняем уже существующие структурные преобразования ELF.
+    // Они не заменяют мутацию инструкций, но самостоятельно изменяют
+    // служебные области файла и не должны зависеть от наличия MOV-пар.
+    let result = match obfelf::obfuscate(code_result.new_bytes, &cands, Some(code_result.seed)) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Дополнительная обработка ELF не удалась: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Не создаём копию, если ни код, ни структурные ELF-этапы ничего не изменили.
+    if result.new_bytes == bytes {
+        eprintln!("Обфускация не внесла изменений: нет безопасных MOV-пар и структурных ELF-областей для преобразования.");
+        return ExitCode::FAILURE;
+    }
+    println!("\n[4/7] Дополнительные изменения ELF:");
+
     println!(
         "  code caves заполнено: {} ({} байт) — свободное место исполняемых секций",
         result.caves, result.cave_bytes
@@ -349,7 +393,7 @@ pub fn run_obf_elf(src_path: &str, want: Option<&str>, seed: Option<u64>) -> Exi
         None => println!("  junk-секция не добавлена (нестандартная раскладка файла)"),
     }
 
-    // ── Шаг 4. Записываем вариант с правами оригинала ──
+    // ── Шаг 5. Записываем вариант с правами оригинала ──
     let (build_dir, _fell_back) = ensure_build_dir(src_path);
     let stem = Path::new(src_path)
         .file_stem()
@@ -365,9 +409,10 @@ pub fn run_obf_elf(src_path: &str, want: Option<&str>, seed: Option<u64>) -> Exi
     if let Ok(md) = std::fs::metadata(src_path) {
         let _ = std::fs::set_permissions(&obf_path, md.permissions());
     }
-    println!("\n[4/6] Обфусцированный ELF записан: {}", obf_path.display());
+    println!("\n[5/7] Обфусцированный ELF записан: {}", obf_path.display());
 
-    // ── Шаг 5. Запускаем обе версии — вывод обязан совпасть ──
+    // ── Шаг 6. Запускаем обе версии — вывод обязан совпасть ──
+    println!("\n[6/7] Проверка запуска и сравнение поведения:");
     let (out_o, code_o) = match run_program(src_path) {
         Ok(v) => v,
         Err(e) => {
@@ -386,13 +431,13 @@ pub fn run_obf_elf(src_path: &str, want: Option<&str>, seed: Option<u64>) -> Exi
     println!("  обфусцирован (код {}): {}", code_b, out_b.trim_end());
     let same = out_o == out_b && code_o == code_b;
 
-    // ── Шаг 6. Инспектор по обфусцированной версии ──
-    println!("\n[6/6] Инспектор по обфусцированной версии:");
+    // ── Шаг 7. Инспектор по обфусцированной версии ──
+    println!("\n[7/7] Инспектор по обфусцированной версии:");
     match std::fs::read(&obf_path) {
         Ok(nb) => match ElfInspector::parse(&obf_path.to_string_lossy(), &nb) {
             Ok(ni) => {
                 println!(
-                    "  секций: было {}, стало {} (+1 junk-секция); кандидатов: было {}, осталось {}; размер файла: {} → {} байт",
+                    "  секций: было {}, стало {} (дополнительные секции при наличии); кандидатов: было {}, осталось {}; размер файла: {} → {} байт",
                     orig_sections,
                     ni.section_count(),
                     cands.len(),
